@@ -1,4 +1,5 @@
-﻿using NzbWebDAV.Clients.Usenet;
+﻿using System.Collections.Concurrent;
+using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
@@ -11,7 +12,7 @@ namespace NzbWebDAV.Queue;
 
 public class QueueManager : IDisposable
 {
-    private InProgressQueueItem? _inProgressQueueItem;
+    private readonly ConcurrentDictionary<Guid, InProgressQueueItem> _inProgressQueueItems = new();
 
     private readonly UsenetStreamingClient _usenetClient;
     private readonly CancellationTokenSource? _cancellationTokenSource;
@@ -21,6 +22,7 @@ public class QueueManager : IDisposable
 
     private CancellationTokenSource _sleepingQueueToken = new();
     private readonly Lock _sleepingQueueLock = new();
+    private readonly SemaphoreSlim _queueSignal = new(0);
 
     public QueueManager(
         UsenetStreamingClient usenetClient,
@@ -38,7 +40,15 @@ public class QueueManager : IDisposable
 
     public (QueueItem? queueItem, int? progress) GetInProgressQueueItem()
     {
-        return (_inProgressQueueItem?.QueueItem, _inProgressQueueItem?.ProgressPercentage);
+        var firstItem = _inProgressQueueItems.Values.FirstOrDefault();
+        return (firstItem?.QueueItem, firstItem?.ProgressPercentage);
+    }
+
+    public List<(QueueItem queueItem, int progress)> GetInProgressQueueItems()
+    {
+        return _inProgressQueueItems.Values
+            .Select(x => (x.QueueItem, x.ProgressPercentage))
+            .ToList();
     }
 
     public void AwakenQueue(DateTime? dateTime = null)
@@ -62,12 +72,23 @@ public class QueueManager : IDisposable
     {
         await LockAsync(async () =>
         {
-            var inProgressId = _inProgressQueueItem?.QueueItem?.Id;
-            if (inProgressId is not null && queueItemIds.Contains(inProgressId.Value))
+            // Cancel and wait for all in-progress items that are being removed
+            var tasksToWait = new List<Task>();
+            foreach (var queueItemId in queueItemIds)
             {
-                await _inProgressQueueItem!.CancellationTokenSource.CancelAsync().ConfigureAwait(false);
-                await _inProgressQueueItem.ProcessingTask.ConfigureAwait(false);
-                _inProgressQueueItem = null;
+                if (_inProgressQueueItems.TryGetValue(queueItemId, out var inProgressItem))
+                {
+                    await inProgressItem.CancellationTokenSource.CancelAsync().ConfigureAwait(false);
+                    tasksToWait.Add(inProgressItem.ProcessingTask);
+                }
+            }
+
+            await Task.WhenAll(tasksToWait).ConfigureAwait(false);
+
+            // Remove from tracking dictionary
+            foreach (var queueItemId in queueItemIds)
+            {
+                _inProgressQueueItems.TryRemove(queueItemId, out _);
             }
 
             await dbClient.RemoveQueueItemsAsync(queueItemIds, ct).ConfigureAwait(false);
@@ -81,16 +102,92 @@ public class QueueManager : IDisposable
         {
             try
             {
-                // get the next queue-item from the database
-                await using var dbContext = new DavDatabaseContext();
-                var dbClient = new DavDatabaseClient(dbContext);
-                var topItem = await LockAsync(() => dbClient.GetTopQueueItem(ct)).ConfigureAwait(false);
-                if (topItem.queueItem is null || topItem.queueNzbStream is null)
+                // Clean up completed downloads
+                var completedIds = _inProgressQueueItems
+                    .Where(kvp => kvp.Value.ProcessingTask.IsCompleted)
+                    .Select(kvp => kvp.Key)
+                    .ToList();
+
+                foreach (var completedId in completedIds)
+                {
+                    _inProgressQueueItems.TryRemove(completedId, out _);
+                }
+
+                // Calculate available capacity
+                var providerConfig = _configManager.GetUsenetProviderConfig();
+                var maxParallelDownloads = providerConfig.TotalParallelConnections;
+                var currentDownloads = _inProgressQueueItems.Count;
+                var availableCapacity = maxParallelDownloads - currentDownloads;
+
+                // Start new downloads while capacity allows
+                while (availableCapacity > 0 && !ct.IsCancellationRequested)
+                {
+                    // Get next queue item, excluding items already in progress
+                    await using var dbContext = new DavDatabaseContext();
+                    var dbClient = new DavDatabaseClient(dbContext);
+                    var excludeIds = _inProgressQueueItems.Keys.ToList();
+                    var nextItem = await dbClient.GetNextQueueItem(excludeIds, ct).ConfigureAwait(false);
+
+                    if (nextItem.queueItem is null || nextItem.queueNzbStream is null)
+                    {
+                        // No more items in queue
+                        break;
+                    }
+
+                    // Start processing this item
+                    var queueItem = nextItem.queueItem;
+                    var queueNzbStream = nextItem.queueNzbStream;
+
+                    // Create dedicated db context for this download
+                    var itemDbContext = new DavDatabaseContext();
+                    var itemDbClient = new DavDatabaseClient(itemDbContext);
+
+                    // Create article-caching client scoped to this download
+                    var cachingUsenetClient = new ArticleCachingNntpClient(_usenetClient);
+
+                    // Create cancellation token source for this download
+                    var itemCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+                    // Begin processing
+                    var inProgressItem = BeginProcessingQueueItem(
+                        itemDbClient,
+                        cachingUsenetClient,
+                        queueItem,
+                        queueNzbStream,
+                        itemCts
+                    );
+
+                    // Track this download
+                    _inProgressQueueItems.TryAdd(queueItem.Id, inProgressItem);
+
+                    // Set up cleanup when task completes
+                    _ = inProgressItem.ProcessingTask.ContinueWith(async _ =>
+                    {
+                        try
+                        {
+                            await itemDbContext.DisposeAsync().ConfigureAwait(false);
+                            cachingUsenetClient.Dispose();
+                            itemCts.Dispose();
+                            await queueNzbStream.DisposeAsync().ConfigureAwait(false);
+
+                            // Signal that capacity is available
+                            _queueSignal.Release();
+                        }
+                        catch (Exception e)
+                        {
+                            Log.Error($"Error during download cleanup: {e.Message}");
+                        }
+                    }, ct);
+
+                    availableCapacity--;
+                }
+
+                // If no downloads are running and queue is empty, wait
+                if (_inProgressQueueItems.IsEmpty)
                 {
                     try
                     {
-                        // if we're done with the queue, wait a minute before checking again.
-                        // or wait until awoken by cancellation of _sleepingQueueToken
+                        // Wait a minute or until awoken
                         await Task.Delay(TimeSpan.FromMinutes(1), _sleepingQueueToken.Token).ConfigureAwait(false);
                     }
                     catch when (_sleepingQueueToken.IsCancellationRequested)
@@ -104,32 +201,35 @@ public class QueueManager : IDisposable
                             }
                         }
                     }
-
-                    continue;
                 }
-
-                // create an article-caching nntp-client.
-                // the cache will be scoped only to this single queue-item.
-                using var cachingUsenetClient = new ArticleCachingNntpClient(_usenetClient);
-
-                // process the queue-item
-                await using var queueNzbStream = topItem.queueNzbStream;
-                using var queueItemCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                await LockAsync(() =>
+                else
                 {
-                    // ReSharper disable twice AccessToDisposedClosure
-                    _inProgressQueueItem = BeginProcessingQueueItem(dbClient, cachingUsenetClient,
-                        topItem.queueItem, queueNzbStream, queueItemCancellationTokenSource);
-                }).ConfigureAwait(false);
-                await (_inProgressQueueItem?.ProcessingTask ?? Task.CompletedTask).ConfigureAwait(false);
+                    // Wait for a download to complete or queue awakening
+                    using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _sleepingQueueToken.Token);
+                    try
+                    {
+                        await _queueSignal.WaitAsync(combinedCts.Token).ConfigureAwait(false);
+                    }
+                    catch when (combinedCts.IsCancellationRequested)
+                    {
+                        if (_sleepingQueueToken.IsCancellationRequested)
+                        {
+                            lock (_sleepingQueueLock)
+                            {
+                                if (!_sleepingQueueToken.TryReset())
+                                {
+                                    _sleepingQueueToken.Dispose();
+                                    _sleepingQueueToken = new CancellationTokenSource();
+                                }
+                            }
+                        }
+                    }
+                }
             }
             catch (Exception e)
             {
-                Log.Error($"An unexpected error occured while processing the queue: {e.Message}");
-            }
-            finally
-            {
-                await LockAsync(() => { _inProgressQueueItem = null; }).ConfigureAwait(false);
+                Log.Error($"An unexpected error occurred while processing the queue: {e.Message}");
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
             }
         }
     }

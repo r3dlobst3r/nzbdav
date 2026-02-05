@@ -6,6 +6,7 @@ import { type TriCheckboxState } from "../tri-checkbox/tri-checkbox"
 import type { PresentationHistorySlot } from "../../route"
 import { getLeafDirectoryName } from "~/utils/path"
 import { PageRow, PageTable } from "../page-table/page-table"
+import { Pagination } from "../pagination/pagination"
 import styles from "../../route.module.css"
 import { PageSection } from "../page-section/page-section"
 
@@ -15,9 +16,12 @@ export type HistoryTableProps = {
     onIsSelectedChanged: (nzo_ids: Set<string>, isSelected: boolean) => void,
     onIsRemovingChanged: (nzo_ids: Set<string>, isRemoving: boolean) => void,
     onRemoved: (nzo_ids: Set<string>) => void,
+    pageNumber: number,
+    totalPages: number,
+    onPageSelected: (page: number) => void,
 }
 
-export function HistoryTable({ historySlots, totalHistoryCount, onIsSelectedChanged, onIsRemovingChanged, onRemoved }: HistoryTableProps) {
+export function HistoryTable({ historySlots, totalHistoryCount, onIsSelectedChanged, onIsRemovingChanged, onRemoved, pageNumber, totalPages, onPageSelected }: HistoryTableProps) {
     const [isConfirmingRemoval, setIsConfirmingRemoval] = useState(false);
     var selectedCount = historySlots.filter(x => !!x.isSelected).length;
     var headerCheckboxState: TriCheckboxState = selectedCount === 0 ? 'none' : selectedCount === historySlots.length ? 'all' : 'some';
@@ -69,7 +73,9 @@ export function HistoryTable({ historySlots, totalHistoryCount, onIsSelectedChan
 
     return (
         <PageSection title={sectionTitle}>
-            <PageTable headerCheckboxState={headerCheckboxState} onHeaderCheckboxChange={onSelectAll}>
+            <PageTable headerCheckboxState={headerCheckboxState} onHeaderCheckboxChange={onSelectAll} footer={
+                totalPages > 1 ? <Pagination pageNumber={pageNumber} totalPages={totalPages} onPageSelected={onPageSelected} /> : undefined
+            }>
                 {historySlots.map(slot =>
                     <HistoryRow
                         key={slot.nzo_id}

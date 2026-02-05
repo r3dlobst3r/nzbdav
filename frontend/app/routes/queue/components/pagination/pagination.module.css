@@ -34,3 +34,9 @@
     color: var(--bs-secondary);
     cursor: not-allowed;
 }
+
+.pageSizeSelector {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}

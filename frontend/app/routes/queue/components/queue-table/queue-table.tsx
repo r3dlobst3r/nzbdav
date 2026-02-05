@@ -7,6 +7,7 @@ import { PageRow, PageTable } from "../page-table/page-table"
 import { PageSection } from "../page-section/page-section"
 import { EmptyQueue } from "../empty-queue/empty-queue"
 import { SimpleDropdown } from "../simple-dropdown/simple-dropdown"
+import { Pagination } from "../pagination/pagination"
 import styles from "../../route.module.css"
 import { WideViewport } from "../wide-viewport/wide-viewport"
 import { ThinViewport } from "../thin-viewport/thin-viewport"
@@ -20,6 +21,12 @@ export type QueueTableProps = {
     onIsRemovingChanged: (nzo_ids: Set<string>, isRemoving: boolean) => void,
     onRemoved: (nzo_ids: Set<string>) => void,
     onUploadClicked?: () => void;
+    pageNumber: number,
+    totalPages: number,
+    pageSize: number,
+    pageSizes: number[],
+    onPageSelected: (page: number) => void,
+    onPageSizeChanged: (size: number) => void,
 }
 
 export function QueueTable({
@@ -31,6 +38,12 @@ export function QueueTable({
     onIsRemovingChanged,
     onRemoved,
     onUploadClicked,
+    pageNumber,
+    totalPages,
+    pageSize,
+    pageSizes,
+    onPageSelected,
+    onPageSizeChanged,
 }: QueueTableProps) {
     const [isConfirmingRemoval, setIsConfirmingRemoval] = useState(false);
     var selectedCount = queueSlots.filter(x => !!x.isSelected).length;
@@ -126,7 +139,16 @@ export function QueueTable({
             {queueSlots?.length == 0 ? (
                 <EmptyQueue onUploadClicked={onUploadClicked} />
             ) : (
-                <PageTable headerCheckboxState={headerCheckboxState} onHeaderCheckboxChange={onSelectAll}>
+                <PageTable headerCheckboxState={headerCheckboxState} onHeaderCheckboxChange={onSelectAll} footer={
+                    <Pagination
+                        pageNumber={pageNumber}
+                        totalPages={totalPages}
+                        onPageSelected={onPageSelected}
+                        pageSize={pageSize}
+                        pageSizes={pageSizes}
+                        onPageSizeChanged={onPageSizeChanged}
+                    />
+                }>
                     {queueSlots.map(slot =>
                         <QueueRow
                             key={slot.nzo_id}

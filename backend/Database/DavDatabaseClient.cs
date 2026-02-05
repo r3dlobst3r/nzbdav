@@ -113,6 +113,44 @@ public sealed class DavDatabaseClient(DavDatabaseContext ctx)
         return (queueItem, queueNzbStream);
     }
 
+    public async Task<(QueueItem? queueItem, Stream? queueNzbStream)> GetNextQueueItem
+    (
+        List<Guid> excludeIds,
+        CancellationToken ct = default
+    )
+    {
+        // read next queue item from database, excluding items already being processed
+        var nowTime = DateTime.Now;
+        var queueItem = await Ctx.QueueItems
+            .OrderByDescending(q => q.Priority)
+            .ThenBy(q => q.CreatedAt)
+            .Where(q => q.PauseUntil == null || nowTime >= q.PauseUntil)
+            .Where(q => !excludeIds.Contains(q.Id))
+            .Skip(0)
+            .Take(1)
+            .FirstOrDefaultAsync(ct).ConfigureAwait(false);
+
+        // attempt to read nzb contents from blob-store.
+        var queueNzbStream = queueItem != null
+            ? BlobStore.ReadBlob(queueItem.Id)
+            : null;
+
+        // otherwise, read nzb contents from database.
+        if (queueItem != null && queueNzbStream == null)
+        {
+            var queueNzbContents = await Ctx.QueueNzbContents
+                .FirstOrDefaultAsync(q => q.Id == queueItem.Id, ct)
+                .ConfigureAwait(false);
+
+            queueNzbStream = queueNzbContents != null
+                ? new MemoryStream(Encoding.UTF8.GetBytes(queueNzbContents.NzbContents))
+                : null;
+        }
+
+        // return
+        return (queueItem, queueNzbStream);
+    }
+
     public Task<QueueItem[]> GetQueueItems
     (
         string? category,

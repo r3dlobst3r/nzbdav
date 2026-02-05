@@ -21,13 +21,18 @@ export type HistoryEvents = {
 export function useQueueEvents(
     setUploadingFiles: (value: React.SetStateAction<UploadingFile[]>) => void,
     setQueueSlots: (value: React.SetStateAction<PresentationQueueSlot[]>) => void,
-    uploadQueueRef: React.RefObject<UploadingFile[]>
+    uploadQueueRef: React.RefObject<UploadingFile[]>,
+    setTotalQueueCount: (value: React.SetStateAction<number>) => void,
+    queuePageRef: React.RefObject<number>,
 ) {
     const onAddQueueSlot = useCallback((queueSlot: QueueSlot) => {
         uploadQueueRef.current = uploadQueueRef.current.filter(x => x.queueSlot.status === "uploading" || x.queueSlot.filename !== queueSlot.filename);
         setUploadingFiles(files => files.filter(f => f.queueSlot.filename !== queueSlot.filename));
-        setQueueSlots(slots => [...slots, queueSlot]);
-    }, [setQueueSlots]);
+        setTotalQueueCount(c => c + 1);
+        if (queuePageRef.current === 1) {
+            setQueueSlots(slots => [...slots, queueSlot]);
+        }
+    }, [setQueueSlots, setTotalQueueCount]);
 
     const onSelectQueueSlots = useCallback((ids: Set<string>, isSelected: boolean) => {
         setUploadingFiles(files => files.map(x => ids.has(x.queueSlot.nzo_id) ? { ...x, queueSlot: { ...x.queueSlot, isSelected } } : x));
@@ -41,8 +46,12 @@ export function useQueueEvents(
     const onRemoveQueueSlots = useCallback((ids: Set<string>) => {
         uploadQueueRef.current = uploadQueueRef.current.filter(x => x.queueSlot.status === "uploading" || !ids.has(x.queueSlot.nzo_id));
         setUploadingFiles(files => files.filter(x => x.queueSlot.status === "uploading" || !ids.has(x.queueSlot.nzo_id)));
-        setQueueSlots(slots => slots.filter(x => !ids.has(x.nzo_id)));
-    }, [setQueueSlots]);
+        setQueueSlots(slots => {
+            const removedCount = slots.filter(x => ids.has(x.nzo_id)).length;
+            setTotalQueueCount(c => Math.max(0, c - removedCount));
+            return slots.filter(x => !ids.has(x.nzo_id));
+        });
+    }, [setQueueSlots, setTotalQueueCount]);
 
     const onChangeQueueSlotStatus = useCallback((message: string) => {
         const [nzo_id, status] = message.split('|');
@@ -65,11 +74,16 @@ export function useQueueEvents(
 }
 
 export function useHistoryEvents(
-    setHistorySlots: (value: React.SetStateAction<PresentationHistorySlot[]>) => void
+    setHistorySlots: (value: React.SetStateAction<PresentationHistorySlot[]>) => void,
+    setTotalHistoryCount: (value: React.SetStateAction<number>) => void,
+    historyPageRef: React.RefObject<number>,
 ) {
     const onAddHistorySlot = useCallback((historySlot: HistorySlot) => {
-        setHistorySlots(slots => [historySlot, ...slots]);
-    }, [setHistorySlots]);
+        setTotalHistoryCount(c => c + 1);
+        if (historyPageRef.current === 1) {
+            setHistorySlots(slots => [historySlot, ...slots]);
+        }
+    }, [setHistorySlots, setTotalHistoryCount]);
 
     const onSelectHistorySlots = useCallback((ids: Set<string>, isSelected: boolean) => {
         setHistorySlots(slots => slots.map(x => ids.has(x.nzo_id) ? { ...x, isSelected } : x));
@@ -80,8 +94,12 @@ export function useHistoryEvents(
     }, [setHistorySlots]);
 
     const onRemoveHistorySlots = useCallback((ids: Set<string>) => {
-        setHistorySlots(slots => slots.filter(x => !ids.has(x.nzo_id)));
-    }, [setHistorySlots]);
+        setHistorySlots(slots => {
+            const removedCount = slots.filter(x => ids.has(x.nzo_id)).length;
+            setTotalHistoryCount(c => Math.max(0, c - removedCount));
+            return slots.filter(x => !ids.has(x.nzo_id));
+        });
+    }, [setHistorySlots, setTotalHistoryCount]);
 
     return memoize({
         onAddHistorySlot,

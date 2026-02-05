@@ -15,29 +15,30 @@ public class GetQueueController(
 {
     private async Task<GetQueueResponse> GetQueueAsync(GetQueueRequest request)
     {
-        // get in progress item
-        var (inProgressQueueItem, progressPercentage) = queueManager.GetInProgressQueueItem();
+        // get all in-progress items
+        var inProgressItems = queueManager.GetInProgressQueueItems();
+        var inProgressIds = inProgressItems.Select(x => x.queueItem.Id).ToHashSet();
 
         // get total count
         var ct = request.CancellationToken;
         var totalCount = await dbClient.GetQueueItemsCount(request.Category, ct).ConfigureAwait(false);
 
-        // get queued items
+        // get queued items, excluding in-progress items
         var getQueueItemsTask = dbClient.GetQueueItems(request.Category, request.Start, request.Limit, ct);
         var queueItems = (await getQueueItemsTask.ConfigureAwait(false))
-            .Where(x => x.Id != inProgressQueueItem?.Id)
+            .Where(x => !inProgressIds.Contains(x.Id))
             .ToArray();
 
         // get slots
-        var slots = queueItems
-            .Prepend(request is { Start: 0, Limit: > 0 } ? inProgressQueueItem : null)
-            .Where(queueItem => queueItem != null)
-            .Select((queueItem, index) =>
-            {
-                var percentage = (queueItem == inProgressQueueItem ? progressPercentage : 0)!.Value;
-                var status = queueItem == inProgressQueueItem ? "Downloading" : "Queued";
-                return GetQueueResponse.QueueSlot.FromQueueItem(queueItem!, index, percentage, status);
-            })
+        var downloadingSlots = request is { Start: 0, Limit: > 0 }
+            ? inProgressItems.Select(item => (queueItem: item.queueItem, percentage: item.progress, status: "Downloading"))
+            : [];
+
+        var queuedSlots = queueItems.Select(queueItem => (queueItem, percentage: 0, status: "Queued"));
+
+        var slots = downloadingSlots
+            .Concat(queuedSlots)
+            .Select((item, index) => GetQueueResponse.QueueSlot.FromQueueItem(item.queueItem, index, item.percentage, item.status))
             .ToList();
 
         // return response

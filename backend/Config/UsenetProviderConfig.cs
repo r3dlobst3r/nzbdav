@@ -11,6 +11,11 @@ public class UsenetProviderConfig
         .Select(x => x.MaxConnections)
         .Sum());
 
+    public int TotalParallelConnections => Math.Max(1, Providers
+        .Where(x => x.Type == ProviderType.Pooled || x.Type == ProviderType.BackupAndStats)
+        .Select(x => x.MaxConnections)
+        .Sum());
+
     public class ConnectionDetails
     {
         public required ProviderType Type { get; set; }
